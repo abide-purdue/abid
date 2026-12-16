@@ -151,7 +151,7 @@ class Messenger < Bot
         sub.string :message_link, 'The URL link to the message to delete', required: true
       end
       purge_cmd.subcommand(:group, 'delete a group of messages') do |sub|
-        sub.channel :channel, 'Target channel; default is implied channel in link arguments or the channel this command is executed in', required: false, types: [0]
+        sub.channel :channel, 'Target channel; defaults to the channel in the message links, else the current channel', required: false, types: [0]
         sub.integer :limit, 'Maximum messages to delete (default 20)', required: false, min_value: 1, max_value: 200
         sub.string :before_message_link, 'Delete messages before this message', required: false
         sub.string :after_message_link, 'Delete messages after this message', required: false
