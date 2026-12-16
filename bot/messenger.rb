@@ -147,13 +147,13 @@ class Messenger < Bot
     end
 
     bot.application_command(:say) do |event|
+      sender = User.find_by(discord_id: event.user.id)
+
+      return event.respond('You are not able to do control AbideBot! Maybe a subscription?', ephemeral: true) unless sender&.leader
+
       message = event.options[:message] || event.options['message']
       channel_id = event.options[:channel] || event.options['channel']
       reply_to = event.options[:reply_to] || event.options['reply_to']
-
-      sender = User.find_by(discord_id: event.user.id)
-
-      return event.respond('You are not able to do that!', ephemeral: true) unless sender&.leader
 
       if reply_to
         message_reference = { message_id: reply_to.to_i, channel_id: channel_id.to_i }
@@ -163,6 +163,25 @@ class Messenger < Bot
 
       bot.send_message(channel_id, message, false, nil, nil, nil, message_reference)
       event.respond content: "Message \"#{message}\" sent to channel <\##{channel_id}>", ephemeral: true
+    end
+
+    bot.application_command(:purge).subcommand(:single) do |event|
+      sender = User.find_by(discord_id: event.user.id)
+
+      return event.respond('You are not able to delete messages!', ephemeral: true) unless sender&.leader
+
+      message_link = event.options[:message_link] || event.options['message_link']
+
+      channel_id, message_id = message_link.split('/').last(2).map { |x| x.to_i } # (&:to_i)
+
+      channel = event.server.channels.find { |c| c.id == channel_id }
+      message = channel&.load_message(message_id)
+
+      return event.respond('Message not found!', ephemeral: true) unless message
+
+      message_content = message.content
+      message&.delete
+      event.respond content: "Message \"#{message_content}\" sent to channel <\##{channel_id}> has been deleted", ephemeral: true
     end
 
     bot.application_command(:login) do |event|
