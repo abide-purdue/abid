@@ -151,7 +151,7 @@ class Messenger < Bot
         sub.string :message_link, 'The URL link to the message to delete', required: true
       end
       purge_cmd.subcommand(:group, 'delete a group of messages') do |sub|
-        sub.channel :channel, 'Target channel; default is implied channel in link arguments or the channel this command is executed in)', required: false, types: [0]
+        sub.channel :channel, 'Target channel; default is implied channel in link arguments or the channel this command is executed in', required: false, types: [0]
         sub.integer :limit, 'Maximum messages to delete (default 20)', required: false, min_value: 1, max_value: 200
         sub.string :before_message_link, 'Delete messages before this message', required: false
         sub.string :after_message_link, 'Delete messages after this message', required: false
@@ -191,10 +191,7 @@ class Messenger < Bot
       next event.respond(content: 'You are not able to make AbideBot reply to messages! Maybe a subscription?', ephemeral: true) unless sender&.leader
 
       message = event.options[:message] || event.options['message']
-      # Registered as `message_link`; reading `reply_to_message_link` always
-      # got nil and crashed on the split below.
       reply_to_message_link = event.options[:message_link] || event.options['message_link']
-      # `|| true` turned an explicit `ping: false` back into true.
       ping = event.options['ping'].nil? ? event.options[:ping] : event.options['ping']
       ping = true if ping.nil?
 
@@ -238,7 +235,8 @@ class Messenger < Bot
 
       option = ->(name) { event.options[name.to_s] || event.options[name] }
 
-      # Arguments: channel (default: current), limit 1–200 (default 20),
+      # Arguments: channel (default: the channel in the message links, or
+      # else the channel this command is run in), limit 1–200 (default 20),
       # before_message_link / after_message_link (both exclusive), and an
       # optional include_pinned (default false) so announcements survive.
       channel_id = option.call(:channel)
@@ -249,11 +247,8 @@ class Messenger < Bot
 
       next event.respond(content: 'Limit must be between 1 and 200.', ephemeral: true) unless limit.between?(1, 200)
 
-      channel = channel_id ? bot.channel(channel_id.to_i) : event.channel
-      next event.respond(content: 'Channel not found!', ephemeral: true) unless channel && channel.server == event.server
-
       # Accepts discord.com / ptb. / canary. / discordapp.com links. Returns
-      # the message id, or an error string to show the user.
+      # [channel_id, message_id], or an error string to show the user.
       link_pattern = %r{\Ahttps?://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/channels/(\d+)/(\d+)/(\d+)/?\z}
       parse_link = lambda do |link, name|
         match = link_pattern.match(link.to_s.strip)
@@ -261,16 +256,35 @@ class Messenger < Bot
 
         guild_id, link_channel_id, message_id = match.captures.map(&:to_i)
         next "`#{name}` must point to a message in this server." unless guild_id == event.server.id
-        next "`#{name}` must point to a message in <##{channel.id}>." unless link_channel_id == channel.id
 
-        message_id
+        [link_channel_id, message_id]
       end
 
-      before_id = before_link && parse_link.call(before_link, 'before_message_link')
-      next event.respond(content: before_id, ephemeral: true) if before_id.is_a?(String)
+      before = before_link && parse_link.call(before_link, 'before_message_link')
+      next event.respond(content: before, ephemeral: true) if before.is_a?(String)
 
-      after_id = after_link && parse_link.call(after_link, 'after_message_link')
-      next event.respond(content: after_id, ephemeral: true) if after_id.is_a?(String)
+      after = after_link && parse_link.call(after_link, 'after_message_link')
+      next event.respond(content: after, ephemeral: true) if after.is_a?(String)
+
+      before_channel_id, before_id = before
+      after_channel_id, after_id = after
+
+      # An explicit channel wins and every link has to be inside it. Without
+      # one, the links decide the channel (and must agree with each other);
+      # with no links either, it's the channel the command was run in.
+      if channel_id
+        target_channel_id = channel_id.to_i
+        mismatched = { 'before_message_link' => before_channel_id, 'after_message_link' => after_channel_id }
+                     .find { |_, link_channel_id| link_channel_id && link_channel_id != target_channel_id }&.first
+        next event.respond(content: "`#{mismatched}` must point to a message in <##{target_channel_id}>.", ephemeral: true) if mismatched
+      elsif before_channel_id && after_channel_id && before_channel_id != after_channel_id
+        next event.respond(content: '`before_message_link` and `after_message_link` must point to messages in the same channel.', ephemeral: true)
+      else
+        target_channel_id = before_channel_id || after_channel_id || event.channel.id
+      end
+
+      channel = bot.channel(target_channel_id)
+      next event.respond(content: 'Channel not found!', ephemeral: true) unless channel && channel.server == event.server
 
       if before_id && after_id && after_id >= before_id
         next event.respond(content: '`after_message_link` must point to an earlier message than `before_message_link`.', ephemeral: true)
