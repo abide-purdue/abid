@@ -142,6 +142,22 @@ class Messenger < Bot
       bot.register_application_command(:login, 'send a login code')
       bot.register_application_command(:'toggle-sniping', 'opt out of being sniped, or back in')
     end
+
+    # /purge single and /purge group. Guild-scoped like the others when the
+    # Abide server row exists.
+    purge_scope = abide ? { server_id: abide.discord_id } : {}
+    bot.register_application_command(:purge, 'delete messages', **purge_scope) do |purge_cmd|
+      purge_cmd.subcommand(:single, 'delete one message') do |sub|
+        sub.string :message_link, 'The URL link to the message to delete', required: true
+      end
+      purge_cmd.subcommand(:group, 'delete a group of messages') do |sub|
+        sub.channel :channel, 'Target channel; default is implied channel in link arguments or the channel this command is executed in)', required: false, types: [0]
+        sub.integer :limit, 'Maximum messages to delete (default 20)', required: false, min_value: 1, max_value: 200
+        sub.string :before_message_link, 'Delete messages before this message', required: false
+        sub.string :after_message_link, 'Delete messages after this message', required: false
+        sub.boolean :include_pinned, 'Also delete pinned messages; default is false', required: false
+      end
+    end
   end
 
   def set_commands
@@ -150,20 +166,20 @@ class Messenger < Bot
     end
 
     bot.application_command(:event).subcommand(:create) do |event|
-      return event.respond(content: 'You are not allowed to do that!') unless User.find_by(discord_id: event.user.id).leader
+      next event.respond(content: 'You are not allowed to do that!') unless User.find_by(discord_id: event.user.id)&.leader
       event_create_message event
     end
 
     bot.application_command(:send) do |event|
       sender = User.find_by(discord_id: event.user.id)
 
-      return event.respond(content: 'You are not able to make AbideBot send messages! Maybe a subscription?', ephemeral: true) unless sender&.leader
+      next event.respond(content: 'You are not able to make AbideBot send messages! Maybe a subscription?', ephemeral: true) unless sender&.leader
 
       message = event.options[:message] || event.options['message']
       channel_id = event.options[:channel] || event.options['channel']
 
       channel = bot.channel(channel_id.to_i)
-      return event.respond(content: 'Channel not found!', ephemeral: true) unless channel && channel.server == event.server
+      next event.respond(content: 'Channel not found!', ephemeral: true) unless channel && channel.server == event.server
 
       channel.send_message(message)
       event.respond content: "Message \"#{message}\" sent to channel <\##{channel_id}>", ephemeral: true
@@ -172,19 +188,23 @@ class Messenger < Bot
     bot.application_command(:reply) do |event|
       sender = User.find_by(discord_id: event.user.id)
 
-      return event.respond(content: 'You are not able to make AbideBot reply to messages! Maybe a subscription?', ephemeral: true) unless sender&.leader
+      next event.respond(content: 'You are not able to make AbideBot reply to messages! Maybe a subscription?', ephemeral: true) unless sender&.leader
 
       message = event.options[:message] || event.options['message']
-      reply_to_message_link = event.options[:reply_to_message_link] || event.options['reply_to_message_link']
-      ping = event.options[:ping] || event.options['ping'] || true
+      # Registered as `message_link`; reading `reply_to_message_link` always
+      # got nil and crashed on the split below.
+      reply_to_message_link = event.options[:message_link] || event.options['message_link']
+      # `|| true` turned an explicit `ping: false` back into true.
+      ping = event.options['ping'].nil? ? event.options[:ping] : event.options['ping']
+      ping = true if ping.nil?
 
       channel_id, replied_message_id = reply_to_message_link.split('/').last(2).map { |x| x.to_i } # (&:to_i)
 
       channel = bot.channel(channel_id)
-      return event.respond(content: 'Channel not found!', ephemeral: true) unless channel && channel.server == event.server
+      next event.respond(content: 'Channel not found!', ephemeral: true) unless channel && channel.server == event.server
 
       replied_message = channel&.load_message(replied_message_id)
-      return event.respond(content: 'Message not found!', ephemeral: true) unless replied_message
+      next event.respond(content: 'Message not found!', ephemeral: true) unless replied_message
 
       replied_message_content = replied_message.content
       replied_message.reply!(message, mention_user: ping)
@@ -194,7 +214,7 @@ class Messenger < Bot
     bot.application_command(:purge).subcommand(:single) do |event|
       sender = User.find_by(discord_id: event.user.id)
 
-      return event.respond(content: 'You are not able to delete messages!', ephemeral: true) unless sender&.leader
+      next event.respond(content: 'You are not able to delete messages!', ephemeral: true) unless sender&.leader
 
       message_link = event.options[:message_link] || event.options['message_link']
 
@@ -202,10 +222,10 @@ class Messenger < Bot
 
       # channel = event.server.channels.find { |c| c.id == channel_id }
       channel = bot.channel(channel_id)
-      return event.respond(content: 'Channel not found!', ephemeral: true) unless channel && channel.server == event.server
+      next event.respond(content: 'Channel not found!', ephemeral: true) unless channel && channel.server == event.server
 
       message = channel&.load_message(message_id)
-      return event.respond(content: 'Message not found!', ephemeral: true) unless message
+      next event.respond(content: 'Message not found!', ephemeral: true) unless message
 
       message_content = message.content
       message&.delete
@@ -214,27 +234,175 @@ class Messenger < Bot
 
     bot.application_command(:purge).subcommand(:group) do |event|
       sender = User.find_by(discord_id: event.user.id)
-      return event.respond('You are not able to delete message groups!', ephemeral: true) unless sender&.leader
+      next event.respond(content: 'You are not able to delete message groups!', ephemeral: true) unless sender&.leader
 
-      channel_id = event.options[:channel] || event.options['channel']
-      limit = event.options[:limit]
-      start_date_time = event.options[:start_date]
-      end_date_time = event.options[:end_date]
+      option = ->(name) { event.options[name.to_s] || event.options[name] }
 
-      return event.respond(content: 'Provide at least one of limit, start date, or end date', ephemeral: true) unless limit || start_date || end_date
+      # Arguments: channel (default: current), limit 1–200 (default 20),
+      # before_message_link / after_message_link (both exclusive), and an
+      # optional include_pinned (default false) so announcements survive.
+      channel_id = option.call(:channel)
+      limit = (option.call(:limit) || 20).to_i
+      before_link = option.call(:before_message_link)
+      after_link = option.call(:after_message_link)
+      include_pinned = option.call(:include_pinned) == true
 
-      channel = bot.channel(channel_id)
-      return event.respond(content: 'Channel not found!', ephemeral: true) unless channel && channel.server == event.server
+      next event.respond(content: 'Limit must be between 1 and 200.', ephemeral: true) unless limit.between?(1, 200)
 
-      num_deleted = 0
+      channel = channel_id ? bot.channel(channel_id.to_i) : event.channel
+      next event.respond(content: 'Channel not found!', ephemeral: true) unless channel && channel.server == event.server
 
-      event.respond content: "#{num_deleted} message#{'s' unless num_deleted == 1} from channel <\##{channel_id}> #{num_deleted == 1 ? 'has' : 'have'} been deleted", ephemeral: true
+      # Accepts discord.com / ptb. / canary. / discordapp.com links. Returns
+      # the message id, or an error string to show the user.
+      link_pattern = %r{\Ahttps?://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/channels/(\d+)/(\d+)/(\d+)/?\z}
+      parse_link = lambda do |link, name|
+        match = link_pattern.match(link.to_s.strip)
+        next "`#{name}` is not a valid message link." unless match
+
+        guild_id, link_channel_id, message_id = match.captures.map(&:to_i)
+        next "`#{name}` must point to a message in this server." unless guild_id == event.server.id
+        next "`#{name}` must point to a message in <##{channel.id}>." unless link_channel_id == channel.id
+
+        message_id
+      end
+
+      before_id = before_link && parse_link.call(before_link, 'before_message_link')
+      next event.respond(content: before_id, ephemeral: true) if before_id.is_a?(String)
+
+      after_id = after_link && parse_link.call(after_link, 'after_message_link')
+      next event.respond(content: after_id, ephemeral: true) if after_id.is_a?(String)
+
+      if before_id && after_id && after_id >= before_id
+        next event.respond(content: '`after_message_link` must point to an earlier message than `before_message_link`.', ephemeral: true)
+      end
+
+      # Fetching history can outlast Discord's 3-second response window.
+      event.defer(ephemeral: true)
+
+      # Walk backwards from `before` (or the present) so the *latest* messages
+      # in range are the ones picked. Discord's `after` parameter returns the
+      # oldest messages after an id, so it is used only as a stopping point.
+      # The ids are fixed here, before confirmation, so anything posted while
+      # the prompt is open can never be swept up.
+      targets = []
+      cursor = before_id
+      reached_after = false
+      history_failed = false
+      10.times do # bounds the walk when skipping lots of pinned messages
+        page = begin
+          channel.history(100, cursor)
+        rescue StandardError => e
+          warn "purge group: reading history of #{channel.id} failed: #{e.class}: #{e.message}"
+          history_failed = true
+          break
+        end
+        break if page.empty?
+
+        page.each do |message|
+          if after_id && message.id <= after_id
+            reached_after = true
+            break
+          end
+          next if message.pinned? && !include_pinned
+
+          targets << message
+          break if targets.size >= limit
+        end
+
+        break if reached_after || targets.size >= limit || page.size < 100
+
+        cursor = page.last.id
+      end
+
+      next event.edit_response(content: "AbideBot couldn't read the history of <##{channel.id}>.") if history_failed
+
+      count = targets.size
+      plural = ->(n) { "#{n} message#{'s' unless n == 1}" }
+
+      next event.edit_response(content: "No matching messages found in <##{channel.id}>.") if count.zero?
+
+      purge = lambda do
+        # Bulk delete only accepts 2–100 messages younger than 14 days; the
+        # rest have to go one at a time. The 5-minute margin keeps messages
+        # right at the cutoff from being refused mid-request.
+        two_weeks_ago = Discordrb::IDObject.synthesise(Time.now - (14 * 24 * 60 * 60) + (5 * 60))
+        recent, old = targets.map(&:id).partition { |id| id > two_weeks_ago }
+        deleted = 0
+        failed = 0
+
+        recent.each_slice(100) do |ids|
+          if ids.size == 1
+            old.concat(ids)
+          else
+            begin
+              deleted += channel.delete_messages(ids, true)
+            rescue StandardError => e
+              warn "purge group: bulk delete in #{channel.id} failed: #{e.class}: #{e.message}"
+              failed += ids.size
+            end
+          end
+        end
+
+        old.each do |id|
+          Discordrb::API::Channel.delete_message(bot.token, channel.id, id)
+          deleted += 1
+        rescue Discordrb::Errors::UnknownMessage
+          # Already gone — nothing to do.
+        rescue StandardError => e
+          warn "purge group: deleting #{id} in #{channel.id} failed: #{e.class}: #{e.message}"
+          failed += 1
+        end
+
+        result = "#{plural.call(deleted)} from <##{channel.id}> #{deleted == 1 ? 'has' : 'have'} been deleted."
+        result += " #{plural.call(failed)} could not be deleted (check AbideBot's Manage Messages permission)." if failed.positive?
+        result
+      end
+
+      next event.edit_response(content: purge.call) if count < 20
+
+      # 20+ messages: ask first. Unique ids keep concurrent prompts apart.
+      nonce = event.interaction.id.to_s
+      confirm_id = "purge_group_confirm_#{nonce}"
+      cancel_id = "purge_group_cancel_#{nonce}"
+
+      event.edit_response(content: "Are you sure you want to delete **#{plural.call(count)}** in <##{channel.id}>?\nThis action cannot be undone.") do |_, view|
+        view.row do |row|
+          row.button label: 'Delete', style: :danger, custom_id: confirm_id
+          row.button label: 'Cancel', style: :secondary, custom_id: cancel_id
+        end
+      end
+
+      # The prompt is ephemeral so only the invoker should ever see it, but
+      # check anyway. add_await! hands back the last event it saw even when the
+      # block rejected it, so the user is re-checked after it returns too.
+      click = bot.add_await!(Discordrb::Events::ButtonEvent, custom_id: /\Apurge_group_(confirm|cancel)_#{nonce}\z/, timeout: 30) do |button_event|
+        next true if button_event.user.id == event.user.id
+
+        button_event.respond(content: 'Only the person who ran this command can confirm it.', ephemeral: true)
+        false
+      end
+
+      unless click && click.user.id == event.user.id
+        next event.edit_response(content: 'Purge cancelled — no response within 30 seconds.')
+      end
+
+      click.defer_update
+
+      next event.edit_response(content: 'Purge cancelled.') if click.custom_id == cancel_id
+
+      # Leader status may have been revoked while the prompt was open.
+      unless User.find_by(discord_id: click.user.id)&.leader
+        next event.edit_response(content: 'You are no longer able to delete message groups.')
+      end
+
+      event.edit_response(content: "Deleting #{plural.call(count)} from <##{channel.id}>…")
+      event.edit_response(content: purge.call)
     end
 
 
     bot.application_command(:login) do |event|
       user = User.find_by(discord_id: event.user.id)
-      return event.respond(content: 'You are not able to do that!', ephemeral: true) unless user&.leader
+      next event.respond(content: 'You are not able to do that!', ephemeral: true) unless user&.leader
       handle_login_code(user)
       event.respond content: 'Your login code has been sent', ephemeral: true
     end
@@ -277,25 +445,25 @@ class Messenger < Bot
 
   def set_button_handlers
     bot.button custom_id: /event_create_modal_1_(\d+)/ do |event|
-      return event.respond('You don\'t have permission to do this!') unless User.find_by(discord_id: event.user.id).leader
+      next event.respond(content: 'You don\'t have permission to do this!') unless User.find_by(discord_id: event.user.id)&.leader
       id = event.custom_id.match(/event_create_modal_1_(\d+)/)[1].to_i
       event_create_pt_one event, id
     end
 
     bot.button custom_id: /event_create_modal_2_(\d+)/ do |event|
-      return event.respond('You don\'t have permission to do this!') unless User.find_by(discord_id: event.user.id).leader
+      next event.respond(content: 'You don\'t have permission to do this!') unless User.find_by(discord_id: event.user.id)&.leader
       id = event.custom_id.match(/event_create_modal_2_(\d+)/)[1].to_i
       event_create_pt_two event, id
     end
 
     bot.button custom_id: /event_create_modal_3_(\d+)/ do |event|
-      return event.respond('You don\'t have permission to do this!') unless User.find_by(discord_id: event.user.id).leader
+      next event.respond(content: 'You don\'t have permission to do this!') unless User.find_by(discord_id: event.user.id)&.leader
       id = event.custom_id.match(/event_create_modal_3_(\d+)/)[1].to_i
       event_create_pt_three event, id
     end
 
     bot.button custom_id: /event_disable_(\d+)/ do |event|
-      return event.respond('You don\'t have permission to do this!') unless User.find_by(discord_id: event.user.id).leader
+      next event.respond(content: 'You don\'t have permission to do this!') unless User.find_by(discord_id: event.user.id)&.leader
       event.defer_update
       id = event.custom_id.match(/event_disable_(\d+)/)[1].to_i
       event_disable event, id
@@ -315,7 +483,7 @@ class Messenger < Bot
     end
 
     bot.button custom_id: /event_delete_(\d+)/ do |event|
-      return event.respond('You don\'t have permission to do this!') unless User.find_by(discord_id: event.user.id).leader
+      next event.respond(content: 'You don\'t have permission to do this!') unless User.find_by(discord_id: event.user.id)&.leader
       event.defer_update
       id = event.custom_id.match(/event_delete_(\d+)/)[1].to_i
       event_delete event, id
