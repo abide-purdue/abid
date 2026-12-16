@@ -118,18 +118,26 @@ class Messenger < Bot
     warn "no '#{ABIDE_SERVER_NAME}' server row — run `rake db:seed` first" if abide.nil?
 
     if abide
-      bot.register_application_command(:say, 'have abide bot say something', server_id: abide.discord_id) do |command|
+      bot.register_application_command(:send, 'have abide bot say something', server_id: abide.discord_id) do |command|
         command.string :message, 'The message to send', required: true
-        command.channel :channel, 'The destination channel', required: true
-        command.string :reply_to, 'Optional message ID to reply to', required: false
+        command.string :channel_link, 'The URL link to the destination channel', required: true
+      end
+      bot.register_application_command(:reply, 'have abide bot reply to something', server_id: abide.discord_id) do |command|
+        command.string :message, 'The message to send', required: true
+        command.string :message_link, 'The URL link to the message to be replied to', required: true
+        command.boolean :ping, 'Whether to ping the author or not; default is true', required: false
       end
       bot.register_application_command(:login, 'send a login code', server_id: abide.discord_id)
       bot.register_application_command(:'toggle-sniping', 'opt out of being sniped, or back in', server_id: abide.discord_id)
     else
-      bot.register_application_command(:say, 'have abide bot say something') do |command|
+      bot.register_application_command(:send, 'have abide bot say something') do |command|
         command.string :message, 'The message to send', required: true
-        command.channel :channel, 'The destination channel', required: true
-        command.string :reply_to, 'Optional message ID to reply to', required: false
+        command.string :channel_link, 'The URL link to the destination channel', required: true
+      end
+      bot.register_application_command(:reply, 'have abide bot reply to something') do |command|
+        command.string :message, 'The message to send', required: true
+        command.string :message_link, 'The URL link to the message to be replied to', required: true
+        command.boolean :ping, 'Whether to ping the author or not; default is true', required: false
       end
       bot.register_application_command(:login, 'send a login code')
       bot.register_application_command(:'toggle-sniping', 'opt out of being sniped, or back in')
@@ -146,23 +154,42 @@ class Messenger < Bot
       event_create_message event
     end
 
-    bot.application_command(:say) do |event|
+    bot.application_command(:send) do |event|
       sender = User.find_by(discord_id: event.user.id)
 
-      return event.respond('You are not able to do control AbideBot! Maybe a subscription?', ephemeral: true) unless sender&.leader
+      return event.respond('You are not able to make AbideBot send messages! Maybe a subscription?', ephemeral: true) unless sender&.leader
 
       message = event.options[:message] || event.options['message']
-      channel_id = event.options[:channel] || event.options['channel']
-      reply_to = event.options[:reply_to] || event.options['reply_to']
+      channel_link = event.options[:channel_link] || event.options['channel_link']
 
-      if reply_to
-        message_reference = { message_id: reply_to.to_i, channel_id: channel_id.to_i }
-      else
-        message_reference = nil
-      end
+      channel_id = channel_link.split('/').last.to_i
+      channel = bot.channel(channel_id)
+      return event.respond('Channel not found!', ephemeral: true) unless channel
 
-      bot.send_message(channel_id, message, false, nil, nil, nil, message_reference)
+      channel.send_message(message)
       event.respond content: "Message \"#{message}\" sent to channel <\##{channel_id}>", ephemeral: true
+    end
+
+    bot.application_command(:reply) do |event|
+      sender = User.find_by(discord_id: event.user.id)
+
+      return event.respond('You are not able to make AbideBot reply to messages! Maybe a subscription?', ephemeral: true) unless sender&.leader
+
+      message = event.options[:message] || event.options['message']
+      reply_to_message_link = event.options[:reply_to_message_link] || event.options['reply_to_message_link']
+      ping = event.options[:ping] || event.options['ping'] || true
+
+      channel_id, replied_message_id = reply_to_message_link.split('/').last(2).map { |x| x.to_i } # (&:to_i)
+
+      channel = bot.channel(channel_id)
+      return event.respond('Channel not found!', ephemeral: true) unless channel && channel.server == event.server
+
+      replied_message = channel&.load_message(replied_message_id)
+      return event.respond('Message not found!', ephemeral: true) unless replied_message
+
+      replied_message_content = replied_message.content
+      replied_message.reply!(message, mention_user: ping)
+      event.respond content: "Message \"#{message}\" sent to channel <\##{channel_id}> replying to message \"#{replied_message_content}\"", ephemeral: true
     end
 
     bot.application_command(:purge).subcommand(:single) do |event|
@@ -174,9 +201,11 @@ class Messenger < Bot
 
       channel_id, message_id = message_link.split('/').last(2).map { |x| x.to_i } # (&:to_i)
 
-      channel = event.server.channels.find { |c| c.id == channel_id }
-      message = channel&.load_message(message_id)
+      # channel = event.server.channels.find { |c| c.id == channel_id }
+      channel = bot.channel(channel_id)
+      return event.respond('Channel not found!', ephemeral: true) unless channel && channel.server == event.server
 
+      message = channel&.load_message(message_id)
       return event.respond('Message not found!', ephemeral: true) unless message
 
       message_content = message.content
