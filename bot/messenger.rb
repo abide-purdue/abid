@@ -2,6 +2,9 @@ class Messenger < Bot
   # The Discord server this bot manages, matched by the Server row's name.
   ABIDE_SERVER_NAME = 'Abide'.freeze
 
+  # Most messages one /purge group can delete.
+  PURGE_GROUP_MAX = 200
+
   attr_reader :bot, :map, :token
 
   # Messenger inherits from Bot but is *constructed by* Bot#initialize, so it
@@ -152,7 +155,8 @@ class Messenger < Bot
       end
       purge_cmd.subcommand(:group, 'delete a group of messages') do |sub|
         sub.channel :channel, 'Target channel; defaults to the channel in the message links, else the current channel', required: false, types: [0]
-        sub.integer :limit, 'Maximum messages to delete (default 20)', required: false, min_value: 1, max_value: 200
+        sub.integer :limit, "Maximum messages to delete (default 20, or max after a link alone; max #{PURGE_GROUP_MAX})",
+                    required: false, min_value: 1, max_value: PURGE_GROUP_MAX, autocomplete: true
         sub.string :before_message_link, 'Delete messages before this message', required: false
         sub.string :after_message_link, 'Delete messages after this message', required: false
         sub.boolean :include_pinned, 'Also delete pinned messages; default is false', required: false
@@ -229,6 +233,16 @@ class Messenger < Bot
       event.respond content: "Message \"#{message_content}\" from channel <\##{channel_id}> has been deleted", ephemeral: true
     end
 
+    # Suggests "max" for /purge group's limit, plus whatever number is being
+    # typed so plain numbers can still be picked.
+    bot.autocomplete(:limit, command_name: :purge, subcommand: :group) do |event|
+      typed = (event.options['limit'] || event.options[:limit]).to_s.strip
+      choices = {}
+      choices[typed] = typed.to_i if typed.match?(/\A\d+\z/) && typed.to_i.between?(1, PURGE_GROUP_MAX)
+      choices["max (#{PURGE_GROUP_MAX})"] = PURGE_GROUP_MAX
+      event.respond(choices: choices)
+    end
+
     bot.application_command(:purge).subcommand(:group) do |event|
       sender = User.find_by(discord_id: event.user.id)
       next event.respond(content: 'You are not able to delete message groups!', ephemeral: true) unless sender&.leader
@@ -236,16 +250,22 @@ class Messenger < Bot
       option = ->(name) { event.options[name.to_s] || event.options[name] }
 
       # Arguments: channel (default: the channel in the message links, or
-      # else the channel this command is run in), limit 1–200 (default 20),
+      # else the channel this command is run in), limit 1–PURGE_GROUP_MAX
+      # (default 20; PURGE_GROUP_MAX when only after_message_link is given, so
+      # "everything after this message" works without a limit — in that case
+      # the oldest messages after the link go first),
       # before_message_link / after_message_link (both exclusive), and an
       # optional include_pinned (default false) so announcements survive.
       channel_id = option.call(:channel)
-      limit = (option.call(:limit) || 20).to_i
       before_link = option.call(:before_message_link)
       after_link = option.call(:after_message_link)
       include_pinned = option.call(:include_pinned) == true
+      default_limit = after_link && !before_link ? PURGE_GROUP_MAX : 20
+      limit = (option.call(:limit) || default_limit).to_i
 
-      next event.respond(content: 'Limit must be between 1 and 200.', ephemeral: true) unless limit.between?(1, 200)
+      unless limit.between?(1, PURGE_GROUP_MAX)
+        next event.respond(content: "Limit must be between 1 and #{PURGE_GROUP_MAX}.", ephemeral: true)
+      end
 
       # Accepts discord.com / ptb. / canary. / discordapp.com links. Returns
       # [channel_id, message_id], or an error string to show the user.
@@ -293,18 +313,21 @@ class Messenger < Bot
       # Fetching history can outlast Discord's 3-second response window.
       event.defer(ephemeral: true)
 
-      # Walk backwards from `before` (or the present) so the *latest* messages
-      # in range are the ones picked. Discord's `after` parameter returns the
-      # oldest messages after an id, so it is used only as a stopping point.
+      # Which end of the range to take when it holds more than `limit`:
+      # - only after_message_link: the *oldest* messages right after it,
+      #   walking forward with Discord's `after` parameter;
+      # - otherwise: the *latest* messages, walking backwards from `before`
+      #   (or the present) and using `after` only as a stopping point.
       # The ids are fixed here, before confirmation, so anything posted while
       # the prompt is open can never be swept up.
+      forward = after_id && !before_id
       targets = []
-      cursor = before_id
+      cursor = forward ? after_id : before_id
       reached_after = false
       history_failed = false
       10.times do # bounds the walk when skipping lots of pinned messages
         page = begin
-          channel.history(100, cursor)
+          forward ? channel.history(100, nil, cursor) : channel.history(100, cursor)
         rescue StandardError => e
           warn "purge group: reading history of #{channel.id} failed: #{e.class}: #{e.message}"
           history_failed = true
@@ -312,8 +335,12 @@ class Messenger < Bot
         end
         break if page.empty?
 
+        # Discord returns pages newest-first either way; sort explicitly so the
+        # walk order never depends on that.
+        page = forward ? page.sort_by(&:id) : page.sort_by(&:id).reverse
+
         page.each do |message|
-          if after_id && message.id <= after_id
+          if !forward && after_id && message.id <= after_id
             reached_after = true
             break
           end
